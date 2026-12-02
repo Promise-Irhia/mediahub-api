@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: mediahub-api
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: API_KEY
+        generateValue: true
+      - key: MAX_UPLOAD_MB
+        value: "200"
+      - key: MAX_CONCURRENT
+        value: "1"
