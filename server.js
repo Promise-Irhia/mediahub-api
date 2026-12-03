@@ -3,24 +3,26 @@ import multer from 'multer';
 import cors from 'cors';
 import rateLimit from 'express-rate-limit';
 import { spawn } from 'node:child_process';
-import { randomUUID, timingSafeEqual } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { TYPES, buildSpec } from './specs.js';
 import { QUALITIES, checkUrl, runFetch } from './fetcher.js';
+import { findUser, parseUsers } from './auth.js';
 
 // ---------- config ----------
 const PORT = Number(process.env.PORT || 3000);
-const API_KEY = process.env.API_KEY;
+const USERS = parseUsers({ apiKey: process.env.API_KEY, userKeys: process.env.USER_KEYS });
+const MAX_JOBS_PER_USER = Number(process.env.MAX_JOBS_PER_USER || 12);
 const MAX_UPLOAD_MB = Number(process.env.MAX_UPLOAD_MB || 200);
 const MAX_CONCURRENT = Math.max(1, Number(process.env.MAX_CONCURRENT || 1));
 const JOB_TTL_MS = Number(process.env.JOB_TTL_MINUTES || 30) * 60_000;
 const WORK_DIR = path.join(os.tmpdir(), 'mediahub-jobs');
 
-if (!API_KEY) {
-  console.error('API_KEY environment variable is required.');
+if (USERS.length === 0) {
+  console.error('Set API_KEY and/or USER_KEYS (name:key,name2:key2) so the server has at least one valid key.');
   process.exit(1);
 }
 
@@ -150,17 +152,22 @@ app.get('/health', (_req, res) => res.json({ ok: true }));
 
 app.use(rateLimit({ windowMs: 60_000, limit: 300, standardHeaders: true, legacyHeaders: false }));
 
-function keyOk(provided) {
-  const a = Buffer.from(String(provided || ''));
-  const b = Buffer.from(API_KEY);
-  return a.length === b.length && timingSafeEqual(a, b);
-}
-
-// Everything below needs the API key (checked before any upload is accepted).
+// Everything below needs a valid key (checked before any upload is accepted).
 app.use((req, res, next) => {
-  if (!keyOk(req.get('x-api-key'))) return res.status(401).json({ error: 'Invalid or missing API key' });
+  const user = findUser(USERS, req.get('x-api-key'));
+  if (!user) return res.status(401).json({ error: 'Invalid or missing access key' });
+  req.user = user;
   next();
 });
+
+// A fair share per person, so one user can't use up the whole server.
+app.use(rateLimit({ windowMs: 60_000, limit: 300, standardHeaders: true, legacyHeaders: false, keyGenerator: (req) => req.user.name }));
+
+const activeCount = (name) => [...jobs.values()].filter((j) => j.owner === name && (j.status === 'queued' || j.status === 'running')).length;
+const ownedJob = (req) => {
+  const job = jobs.get(req.params.id);
+  return job && (req.user.admin || job.owner === req.user.name) ? job : undefined;
+};
 
 const upload = multer({
   storage: multer.diskStorage({
@@ -185,6 +192,7 @@ app.post('/jobs', upload.single('file'), async (req, res) => {
     return res.status(code).json({ error });
   };
 
+  if (req.file && activeCount(req.user.name) >= MAX_JOBS_PER_USER) return reject(429, 'Too many jobs in progress. Wait for some to finish.');
   if (!req.file) return reject(400, 'No file uploaded (the form field must be named "file")');
   const type = String(req.body?.type || '');
   if (!TYPES.includes(type)) return reject(400, `Unknown job type. Use one of: ${TYPES.join(', ')}`);
@@ -202,6 +210,7 @@ app.post('/jobs', upload.single('file'), async (req, res) => {
   const job = {
     id: req.jobId,
     kind: 'ffmpeg',
+    owner: req.user.name,
     type,
     spec,
     dir,
@@ -217,6 +226,7 @@ app.post('/jobs', upload.single('file'), async (req, res) => {
   };
   jobs.set(job.id, job);
   waiting.push(job);
+  console.log(`[${req.user.name}] ${type} job ${job.id.slice(0, 8)}`);
   pump();
   res.status(202).json({ id: job.id });
 });
@@ -224,6 +234,7 @@ app.post('/jobs', upload.single('file'), async (req, res) => {
 app.post('/fetch', express.json({ limit: '10kb' }), async (req, res) => {
   const check = checkUrl(req.body?.url);
   if (!check.ok) return res.status(400).json({ error: check.error });
+  if (activeCount(req.user.name) >= MAX_JOBS_PER_USER) return res.status(429).json({ error: 'Too many jobs in progress. Wait for some to finish.' });
   const quality = QUALITIES.includes(req.body?.quality) ? req.body.quality : 'best';
 
   const id = randomUUID();
@@ -233,6 +244,7 @@ app.post('/fetch', express.json({ limit: '10kb' }), async (req, res) => {
     id,
     kind: 'fetch',
     type: 'fetch',
+    owner: req.user.name,
     fetch: { url: check.url, quality },
     dir,
     outputPath: null,
@@ -246,12 +258,13 @@ app.post('/fetch', express.json({ limit: '10kb' }), async (req, res) => {
   };
   jobs.set(id, job);
   waiting.push(job);
+  console.log(`[${req.user.name}] fetch job ${id.slice(0, 8)} (${new URL(check.url).hostname})`);
   pump();
   res.status(202).json({ id });
 });
 
 app.get('/jobs/:id', (req, res) => {
-  const job = jobs.get(req.params.id);
+  const job = ownedJob(req);
   if (!job) return res.status(404).json({ error: 'Job not found' });
   res.json({
     id: job.id,
@@ -263,14 +276,14 @@ app.get('/jobs/:id', (req, res) => {
 });
 
 app.get('/jobs/:id/result', (req, res) => {
-  const job = jobs.get(req.params.id);
+  const job = ownedJob(req);
   if (!job) return res.status(404).json({ error: 'Job not found' });
   if (job.status !== 'done') return res.status(409).json({ error: 'Result not ready' });
   res.download(job.outputPath, job.outputName);
 });
 
 app.delete('/jobs/:id', async (req, res) => {
-  const job = jobs.get(req.params.id);
+  const job = ownedJob(req);
   if (job) await removeJob(job);
   res.json({ ok: true });
 });

@@ -10,7 +10,7 @@ RUN curl -fsSL https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_
 WORKDIR /app
 COPY package.json ./
 RUN npm install --omit=dev
-COPY server.js specs.js fetcher.js ./
+COPY server.js specs.js fetcher.js auth.js ./
 ENV NODE_ENV=production
 EXPOSE 3000
 CMD ["node", "server.js"]

@@ -1,25 +1,26 @@
 # MediaHub API
 
-Small Node + FFmpeg (+ yt-dlp) service for the MediaHub app.
+Small Node + FFmpeg (+ yt-dlp) service for the MediaHub app and web page.
+
+## Access keys (one per person)
+Set `USER_KEYS` in Render's Environment tab as `name:key,name2:key2`, for example `anna:3f9c...,bob:a71d...`.
+Keys must be at least 16 characters. To remove someone, delete their entry and redeploy.
+`API_KEY` still works and acts as the admin key (it can also see every job). Each person only sees their own jobs,
+the server logs which person started which job (never the full links), and each person has their own rate limit
+and a cap on jobs in progress.
 
 ## Endpoints
-- `GET /health` (no key) wakes the server and checks it's up
+- `GET /health` (no key)
 - `POST /jobs` multipart: `file`, `type` (convert | audio | gif | subtitle), `options` (JSON) -> `{ id }`
 - `POST /fetch` JSON: `{ "url": "...", "quality": "best|1080|720|480|audio" }` -> `{ id }`
-  Fetches a video from an allow-listed site with yt-dlp (x.com, twitter.com, tiktok.com, youtube.com, youtu.be by default)
 - `GET /jobs/:id` -> `{ status, progress, error, outputName }`
 - `GET /jobs/:id/result` downloads the output
 - `DELETE /jobs/:id` cancels and cleans up
 
-Every endpoint except `/health` needs the header `x-api-key: <API_KEY>`.
+Send the key in the `x-api-key` header.
 
 ## Environment variables
-- `API_KEY` (required)
-- `MAX_UPLOAD_MB` (default 200)
-- `MAX_CONCURRENT` (default 1)
-- `JOB_TTL_MINUTES` (default 30): finished files are deleted after this
-- `FETCH_ALLOWED_HOSTS` (optional): extra comma-separated domains `/fetch` may use
-- `YTDLP_MAX_FILESIZE` (default 300M), `FETCH_TIMEOUT_MINUTES` (default 10)
-
-Note: yt-dlp is kept up to date automatically (checked daily), but sites change often and some block cloud servers
-(YouTube in particular), so some links will fail with a message saying why.
+- `API_KEY` and/or `USER_KEYS` (at least one is required)
+- `MAX_JOBS_PER_USER` (default 12), `MAX_UPLOAD_MB` (default 200), `MAX_CONCURRENT` (default 1)
+- `JOB_TTL_MINUTES` (default 30)
+- `FETCH_ALLOWED_HOSTS`, `YTDLP_MAX_FILESIZE` (default 300M), `FETCH_TIMEOUT_MINUTES` (default 10)
