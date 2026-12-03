@@ -9,6 +9,7 @@ import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { TYPES, buildSpec } from './specs.js';
+import { QUALITIES, checkUrl, runFetch } from './fetcher.js';
 
 // ---------- config ----------
 const PORT = Number(process.env.PORT || 3000);
@@ -87,8 +88,20 @@ function runFfmpeg(job, args, totalSeconds) {
 
 async function run(job) {
   job.status = 'running';
-  const output = path.join(job.dir, `output.${job.spec.ext}`);
   try {
+    if (job.kind === 'fetch') {
+      const result = await runFetch(job, (p) => {
+        job.progress = Math.max(job.progress, p);
+      });
+      if (job.status === 'cancelled') return;
+      job.outputPath = result.outputPath;
+      job.outputName = result.outputName;
+      job.progress = 1;
+      job.status = 'done';
+      return;
+    }
+
+    const output = path.join(job.dir, `output.${job.spec.ext}`);
     const duration = await probeDuration(job.inputPath);
     const limit = job.spec.limitSeconds;
     const total = limit ? Math.min(duration ?? limit, limit) : duration;
@@ -188,6 +201,7 @@ app.post('/jobs', upload.single('file'), async (req, res) => {
   const base = path.parse(req.file.originalname).name.replace(/[^\w.-]+/g, '_').slice(0, 80) || 'output';
   const job = {
     id: req.jobId,
+    kind: 'ffmpeg',
     type,
     spec,
     dir,
@@ -205,6 +219,35 @@ app.post('/jobs', upload.single('file'), async (req, res) => {
   waiting.push(job);
   pump();
   res.status(202).json({ id: job.id });
+});
+
+app.post('/fetch', express.json({ limit: '10kb' }), async (req, res) => {
+  const check = checkUrl(req.body?.url);
+  if (!check.ok) return res.status(400).json({ error: check.error });
+  const quality = QUALITIES.includes(req.body?.quality) ? req.body.quality : 'best';
+
+  const id = randomUUID();
+  const dir = path.join(WORK_DIR, id);
+  await fsp.mkdir(dir, { recursive: true });
+  const job = {
+    id,
+    kind: 'fetch',
+    type: 'fetch',
+    fetch: { url: check.url, quality },
+    dir,
+    outputPath: null,
+    outputName: 'video.mp4',
+    status: 'queued',
+    progress: 0,
+    error: null,
+    proc: null,
+    createdAt: Date.now(),
+    finishedAt: null,
+  };
+  jobs.set(id, job);
+  waiting.push(job);
+  pump();
+  res.status(202).json({ id });
 });
 
 app.get('/jobs/:id', (req, res) => {
@@ -237,11 +280,23 @@ app.use((err, req, res, _next) => {
   if (req.jobId && !jobs.has(req.jobId)) {
     fsp.rm(path.join(WORK_DIR, req.jobId), { recursive: true, force: true }).catch(() => {});
   }
+  if (err?.type === 'entity.parse.failed') return res.status(400).json({ error: 'Invalid request body' });
   if (err?.code === 'LIMIT_FILE_SIZE') {
     return res.status(413).json({ error: `File too large (max ${MAX_UPLOAD_MB} MB)` });
   }
   console.error(err);
   res.status(500).json({ error: 'Server error' });
 });
+
+function updateYtDlp() {
+  try {
+    const p = spawn('yt-dlp', ['-U'], { stdio: 'ignore' });
+    p.on('error', () => {});
+  } catch {
+    // yt-dlp not installed; fetch jobs will report that
+  }
+}
+updateYtDlp();
+setInterval(updateYtDlp, 24 * 60 * 60 * 1000).unref();
 
 app.listen(PORT, '0.0.0.0', () => console.log(`MediaHub API listening on ${PORT}`));
